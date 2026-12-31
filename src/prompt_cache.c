@@ -43,6 +43,18 @@ static BnAllocator resolve_alloc(BnAllocator *a) {
     return bn_allocator_default();
 }
 
+static int mul_size_overflow(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) return 1;
+    *out = a * b;
+    return 0;
+}
+
+static int add_size_overflow(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) return 1;
+    *out = a + b;
+    return 0;
+}
+
 // Free a single entry's buffers
 static void entry_free(BnPromptCacheEntry *e, BnAllocator *a) {
     if (e->tokens) {
@@ -130,35 +142,64 @@ int bn_prompt_cache_store(BnPromptCache *cache, const BnModel *model,
     int n_attn = bn_model_prompt_cache_attention_layer_count(cfg);
     int kv_dim = cfg->kv_dim;
     int tq_bits = cfg->kv_tq_bits;
+    if (n_attn <= 0 || kv_dim <= 0) return -2;
 
-    // Compute per-cache byte sizes
-    size_t key_bytes, val_bytes;
-    if (tq_bits > 0 && bn_model_tq_state(model)) {
+    const BnTQState *tq = (tq_bits > 0) ? bn_model_tq_state(model) : NULL;
+
+    // Compute per-cache byte sizes with overflow checks
+    size_t key_bytes = 0, val_bytes = 0, kv_total = 0;
+    size_t tok_bytes = 0, entry_total = 0;
+    size_t tmp_bytes = 0;
+    if (tq) {
         // TQ path: packed bytes per head, n_kv_heads heads per position
-        int kb = bn_tq_key_bytes(bn_model_tq_state(model));
-        int vb = bn_tq_value_bytes(bn_model_tq_state(model));
-        key_bytes = (size_t)n_attn * (size_t)n_tokens * (size_t)cfg->n_kv_heads * (size_t)kb;
-        val_bytes = (size_t)n_attn * (size_t)n_tokens * (size_t)cfg->n_kv_heads * (size_t)vb;
+        int kb = bn_tq_key_bytes(tq);
+        int vb = bn_tq_value_bytes(tq);
+        if (cfg->n_kv_heads <= 0 || kb <= 0 || vb <= 0) return -2;
+        if (!session->state.key_cache_tq || !session->state.value_cache_tq) return -2;
+        if (mul_size_overflow((size_t)n_attn, (size_t)n_tokens, &tmp_bytes) ||
+            mul_size_overflow(tmp_bytes, (size_t)cfg->n_kv_heads, &tmp_bytes) ||
+            mul_size_overflow(tmp_bytes, (size_t)kb, &key_bytes) ||
+            mul_size_overflow(tmp_bytes, (size_t)vb, &val_bytes)) {
+            return -2;
+        }
     } else {
         // FP32/FP16 path
         size_t elem_size = cfg->kv_f16 ? sizeof(uint16_t) : sizeof(float);
-        key_bytes = (size_t)n_attn * (size_t)n_tokens * (size_t)kv_dim * elem_size;
+        if (!session->state.key_cache || !session->state.value_cache) return -2;
+        if (mul_size_overflow((size_t)n_attn, (size_t)n_tokens, &tmp_bytes) ||
+            mul_size_overflow(tmp_bytes, (size_t)kv_dim, &tmp_bytes) ||
+            mul_size_overflow(tmp_bytes, elem_size, &key_bytes)) {
+            return -2;
+        }
         val_bytes = key_bytes;
     }
-    size_t tok_bytes = (size_t)n_tokens * sizeof(int);
-    size_t entry_total = key_bytes + val_bytes + tok_bytes;
+    if (mul_size_overflow((size_t)n_tokens, sizeof(int), &tok_bytes) ||
+        add_size_overflow(key_bytes, val_bytes, &kv_total) ||
+        add_size_overflow(kv_total, tok_bytes, &entry_total)) {
+        return -2;
+    }
 
     cache_lock(cache);
 
-    // Evict until we have space (if max_bytes is set)
+    // Reject entries that cannot fit in the configured budget before evicting anything
     if (cache->max_bytes > 0) {
-        while (cache->used_bytes + entry_total > cache->max_bytes && cache->n_entries > 0)
+        if (entry_total > cache->max_bytes) {
+            cache_unlock(cache);
+            return -2;
+        }
+        while (cache->used_bytes > cache->max_bytes - entry_total && cache->n_entries > 0)
             evict_oldest(cache);
     }
 
     // Evict if at max entries
     while (cache->n_entries >= BN_PROMPT_CACHE_MAX_ENTRIES)
         evict_oldest(cache);
+
+    size_t next_used = 0;
+    if (add_size_overflow(cache->used_bytes, entry_total, &next_used)) {
+        cache_unlock(cache);
+        return -2;
+    }
 
     // Allocate entry buffers
     int *tok_copy = (int *)bn_malloc(&cache->alloc, tok_bytes);
@@ -175,10 +216,10 @@ int bn_prompt_cache_store(BnPromptCache *cache, const BnModel *model,
     // Copy token sequence
     memcpy(tok_copy, tokens, tok_bytes);
 
-    if (tq_bits > 0 && bn_model_tq_state(model)) {
+    if (tq) {
         // TQ path: copy from session's TQ packed caches
-        int kb = bn_tq_key_bytes(bn_model_tq_state(model));
-        int vb = bn_tq_value_bytes(bn_model_tq_state(model));
+        int kb = bn_tq_key_bytes(tq);
+        int vb = bn_tq_value_bytes(tq);
         size_t pos_stride_k = (size_t)cfg->n_kv_heads * kb;
         size_t pos_stride_v = (size_t)cfg->n_kv_heads * vb;
         size_t layer_stride_src_k = (size_t)cfg->seq_len * pos_stride_k;
@@ -225,7 +266,7 @@ int bn_prompt_cache_store(BnPromptCache *cache, const BnModel *model,
     e->n_attn_layers = n_attn;
     e->kv_dim = kv_dim;
     cache->n_entries++;
-    cache->used_bytes += entry_total;
+    cache->used_bytes = next_used;
 
     cache_unlock(cache);
     return 0;
@@ -244,6 +285,7 @@ int bn_prompt_cache_restore(BnPromptCache *cache, const BnModel *model,
     int n_attn = bn_model_prompt_cache_attention_layer_count(cfg);
     int kv_dim = cfg->kv_dim;
     int tq_bits = cfg->kv_tq_bits;
+    if (n_attn <= 0 || kv_dim <= 0) return 0;
 
     cache_lock(cache);
 
@@ -292,6 +334,10 @@ int bn_prompt_cache_restore(BnPromptCache *cache, const BnModel *model,
         // TQ path: copy packed bytes into session's TQ caches
         int kb = bn_tq_key_bytes(bn_model_tq_state(model));
         int vb = bn_tq_value_bytes(bn_model_tq_state(model));
+        if (cfg->n_kv_heads <= 0 || kb <= 0 || vb <= 0) {
+            cache_unlock(cache);
+            return 0;
+        }
         size_t pos_stride_k = (size_t)cfg->n_kv_heads * kb;
         size_t pos_stride_v = (size_t)cfg->n_kv_heads * vb;
         size_t layer_stride_src_k = (size_t)e->n_tokens * pos_stride_k;
@@ -305,6 +351,10 @@ int bn_prompt_cache_restore(BnPromptCache *cache, const BnModel *model,
         uint8_t *dst_v = session->state.value_cache_tq;
         const uint8_t *src_k = (const uint8_t *)e->key_cache;
         const uint8_t *src_v = (const uint8_t *)e->value_cache;
+        if (!dst_k || !dst_v || !src_k || !src_v) {
+            cache_unlock(cache);
+            return 0;
+        }
 
         for (int a = 0; a < n_attn; a++) {
             memcpy(dst_k + a * layer_stride_dst_k, src_k + a * layer_stride_src_k, copy_per_layer_k);
@@ -321,6 +371,10 @@ int bn_prompt_cache_restore(BnPromptCache *cache, const BnModel *model,
         uint8_t *dst_v = (uint8_t *)session->state.value_cache;
         const uint8_t *src_k = (const uint8_t *)e->key_cache;
         const uint8_t *src_v = (const uint8_t *)e->value_cache;
+        if (!dst_k || !dst_v || !src_k || !src_v) {
+            cache_unlock(cache);
+            return 0;
+        }
 
         for (int a = 0; a < n_attn; a++) {
             memcpy(dst_k + a * layer_stride_dst, src_k + a * layer_stride_src, copy_per_layer);

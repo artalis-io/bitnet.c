@@ -561,6 +561,99 @@ static void test_backend_only_reject(void) {
     puts("Backend-only prompt cache rejection PASSED");
 }
 
+static void test_oversized_entry_preserves_cache(void) {
+    printf("test_oversized_entry_preserves_cache... ");
+
+    BnModel model;
+    memset(&model, 0, sizeof(model));
+    init_test_config(&model.config);
+
+    // 2 tokens: 4 * 2 * 64 * 4 * 2 + 8 = 4104 bytes (fits).
+    // 3 tokens: 4 * 3 * 64 * 4 * 2 + 12 = 6156 bytes (exceeds budget).
+    size_t budget = 5000;
+    BnPromptCache *pc = bn_prompt_cache_create(budget, NULL);
+    BnSession *s = bn_session_create(&model, NULL);
+    assert(pc && s);
+
+    int tok1[] = {1, 2};
+    write_kv_pattern(s, &model.config, 0, 2, 1.0f);
+    s->pos = 2;
+    assert(bn_prompt_cache_store(pc, &model, s, tok1, 2) == 0);
+    size_t saved_bytes = bn_prompt_cache_bytes(pc);
+    assert(bn_prompt_cache_count(pc) == 1);
+    assert(saved_bytes <= budget);
+
+    // Oversized entry must be rejected without evicting existing entries.
+    int tok_big[] = {3, 4, 5};
+    write_kv_pattern(s, &model.config, 0, 3, 2.0f);
+    s->pos = 3;
+    assert(bn_prompt_cache_store(pc, &model, s, tok_big, 3) == -2);
+    assert(bn_prompt_cache_count(pc) == 1);
+    assert(bn_prompt_cache_bytes(pc) == saved_bytes);
+
+    BnSession *s2 = bn_session_create(&model, NULL);
+    assert(s2);
+    assert(bn_prompt_cache_restore(pc, &model, s2, tok1, 2) == 2);
+    assert(verify_kv_pattern(s2, &model.config, 0, 2, 1.0f));
+    assert(bn_prompt_cache_restore(pc, &model, s2, tok_big, 3) == 0);
+
+    // Exact-fit entry (budget == entry_total) must still succeed.
+    BnPromptCache *pc_exact = bn_prompt_cache_create(saved_bytes, NULL);
+    assert(pc_exact);
+    assert(bn_prompt_cache_store(pc_exact, &model, s, tok1, 2) == 0);
+    assert(bn_prompt_cache_count(pc_exact) == 1);
+    assert(bn_prompt_cache_bytes(pc_exact) == saved_bytes);
+
+    bn_session_free(s, NULL);
+    bn_session_free(s2, NULL);
+    bn_prompt_cache_free(pc);
+    bn_prompt_cache_free(pc_exact);
+    printf("PASSED\n");
+}
+
+static void test_size_overflow_and_invalid_dims_rejected(void) {
+    printf("test_size_overflow_and_invalid_dims_rejected... ");
+
+    BnModel small_model;
+    memset(&small_model, 0, sizeof(small_model));
+    init_test_config(&small_model.config);
+    BnSession *s = bn_session_create(&small_model, NULL);
+    BnPromptCache *pc = bn_prompt_cache_create(0, NULL);
+    assert(s && pc);
+
+    int tokens[] = {1, 2};
+    s->pos = 2;
+
+    // Negative kv_dim must fail cleanly instead of wrapping to huge size_t.
+    BnModel bad = small_model;
+    bad.config.kv_dim = -1;
+    assert(bn_prompt_cache_store(pc, &bad, s, tokens, 2) == -2);
+    assert(bn_prompt_cache_restore(pc, &bad, s, tokens, 2) == 0);
+
+    // Dimension product overflowing 64-bit size_t:
+    // n_layers=1073741824 (2^30), n_tokens=2, kv_dim=1073741824 (2^30), elem=4 -> 2^63,
+    // then key_bytes + val_bytes = 2^64 (wraps to 0 on 64-bit!).
+    bad = small_model;
+    bad.config.n_layers = 1 << 30;
+    bad.config.kv_dim = 1 << 30;
+    bad.config.seq_len = 2;
+    assert(bn_prompt_cache_store(pc, &bad, s, tokens, 2) == -2);
+    assert(bn_prompt_cache_count(pc) == 0);
+    assert(bn_prompt_cache_bytes(pc) == 0);
+
+    // Overflowing cache->used_bytes + entry_total must not bypass eviction.
+    BnPromptCache *pc_budget = bn_prompt_cache_create(5000, NULL);
+    assert(pc_budget);
+    pc_budget->used_bytes = SIZE_MAX - 100;
+    assert(bn_prompt_cache_store(pc_budget, &small_model, s, tokens, 2) == -2);
+    assert(bn_prompt_cache_count(pc_budget) == 0);
+
+    bn_session_free(s, NULL);
+    bn_prompt_cache_free(pc);
+    bn_prompt_cache_free(pc_budget);
+    printf("PASSED\n");
+}
+
 int main(void) {
     test_backend_only_reject();
     test_model_supported_policy();
@@ -570,6 +663,8 @@ int main(void) {
     test_cache_miss();
     test_fp16_roundtrip();
     test_eviction();
+    test_oversized_entry_preserves_cache();
+    test_size_overflow_and_invalid_dims_rejected();
     test_hybrid_reject();
     test_clear();
     test_best_prefix();
